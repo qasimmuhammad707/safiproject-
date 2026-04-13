@@ -6,6 +6,7 @@ on:
       - dev
 
 env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
   CONTAINER_NAME: practice-frontend-container
   IMAGE_NAME: practice-frontend-image
   INTERNAL_PORT: 80
