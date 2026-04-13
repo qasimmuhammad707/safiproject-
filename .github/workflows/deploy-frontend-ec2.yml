@@ -1,0 +1,112 @@
+name: Deploy Frontend to EC2
+
+on:
+  push:
+    branches:
+      - dev
+
+env:
+  CONTAINER_NAME: practice-frontend-container
+  IMAGE_NAME: practice-frontend-image
+  INTERNAL_PORT: 80
+  HOST_PORT: 3000
+  TARGET_DIR: /home/ubuntu/practice_frontend
+  AWS_REGION: ap-south-1
+  SECRET_NAME: dev/practice-frontend
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      ##################################################
+      # 1. Checkout repository
+      ##################################################
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      ##################################################
+      # 2. Configure AWS credentials
+      ##################################################
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      ##################################################
+      # 3. Fetch secrets from AWS Secrets Manager
+      ##################################################
+      - name: Fetch secrets
+        shell: bash
+        run: |
+          SECRET_JSON=$(aws secretsmanager get-secret-value \
+            --secret-id "$SECRET_NAME" \
+            --query SecretString \
+            --output text)
+
+          echo "$SECRET_JSON" > secret.json
+
+          # EC2 connection details
+          echo "EC2_USERNAME=$(jq -r .EC2_USERNAME secret.json)" >> "$GITHUB_ENV"
+          echo "EC2_HOSTNAME=$(jq -r .EC2_HOSTNAME secret.json)" >> "$GITHUB_ENV"
+
+          # React environment variables
+          echo "REACT_APP_API_URL=$(jq -r .REACT_APP_API_URL secret.json)" >> "$GITHUB_ENV"
+          echo "REACT_APP_ENV=$(jq -r .REACT_APP_ENV secret.json)" >> "$GITHUB_ENV"
+          echo "GENERATE_SOURCEMAP=$(jq -r .GENERATE_SOURCEMAP secret.json)" >> "$GITHUB_ENV"
+
+          # Save PEM key for SSH
+          jq -r .EC2_PEM_FILE secret.json > key.pem
+          chmod 600 key.pem
+
+      ##################################################
+      # 4. Copy source code to EC2
+      ##################################################
+      - name: Copy project to EC2
+        shell: bash
+        run: |
+          rsync -avz --delete \
+            -e "ssh -i key.pem -o StrictHostKeyChecking=no" \
+            ./ "$EC2_USERNAME@$EC2_HOSTNAME:$TARGET_DIR"
+
+      ##################################################
+      # 5. Build & run Docker container on EC2
+      ##################################################
+      - name: Deploy container on EC2
+        shell: bash
+        run: |
+          ssh -i key.pem -o StrictHostKeyChecking=no \
+          "$EC2_USERNAME@$EC2_HOSTNAME" << EOF
+          set -e
+
+          echo ">>> Going to project folder..."
+          cd "$TARGET_DIR"
+
+          echo ">>> Writing .env file..."
+          cat > .env <<EOT
+          REACT_APP_API_URL=$REACT_APP_API_URL
+          REACT_APP_ENV=$REACT_APP_ENV
+          GENERATE_SOURCEMAP=$GENERATE_SOURCEMAP
+          EOT
+
+          echo ">>> Stopping old container..."
+          docker stop "$CONTAINER_NAME" || true
+          docker rm "$CONTAINER_NAME" || true
+
+          echo ">>> Removing old image..."
+          docker rmi "$IMAGE_NAME" || true
+
+          echo ">>> Building new image..."
+          docker build -t "$IMAGE_NAME" .
+
+          echo ">>> Starting new container..."
+          docker run -d \
+            --name "$CONTAINER_NAME" \
+            --restart unless-stopped \
+            -p "$HOST_PORT:$INTERNAL_PORT" \
+            "$IMAGE_NAME"
+
+          echo ">>> Frontend deployed successfully on port $HOST_PORT"
+          EOF
